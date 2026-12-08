@@ -53,10 +53,6 @@ class DatasetConfigResponse(DatasetConfigBase):
     id: int
     owner_id: int
     created_at: datetime
-    is_downloaded: Optional[bool] = False
-    download_job_id: Optional[int] = None
-    download_job_status: Optional[str] = None
-    progress_text: Optional[str] = None
 
     class Config:
         orm_mode = True

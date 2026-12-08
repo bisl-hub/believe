@@ -103,39 +103,7 @@ def v1_list_datasets(
     db: Session = Depends(get_db),
 ):
     """List all dataset configurations for the project."""
-    configs = db.query(DatasetConfig).filter(DatasetConfig.project_id == project.id).all()
-
-    download_jobs = (
-        db.query(job_model.Job)
-        .filter(
-            job_model.Job.project_id == project.id,
-            job_model.Job.job_type == job_model.JobType.DOWNLOAD,
-        )
-        .order_by(job_model.Job.created_at.desc())
-        .all()
-    )
-    latest_jobs = {}
-    for j in download_jobs:
-        if j.query_term not in latest_jobs:
-            latest_jobs[j.query_term] = j
-
-    result = []
-    for c in configs:
-        job = latest_jobs.get(c.query)
-        result.append({
-            "id": c.id,
-            "project_id": c.project_id,
-            "owner_id": c.owner_id,
-            "created_at": c.created_at,
-            "name": c.name,
-            "source_type": c.source_type,
-            "query": c.query,
-            "is_downloaded": bool(job and job.status == job_model.JobStatus.COMPLETED),
-            "download_job_id": job.id if job else None,
-            "download_job_status": job.status if job else None,
-            "progress_text": job.progress_text if job else None,
-        })
-    return result
+    return db.query(DatasetConfig).filter(DatasetConfig.project_id == project.id).all()
 
 
 @router.post("/datasets", response_model=DatasetConfigResponse, summary="Create dataset config")
@@ -145,8 +113,10 @@ def v1_create_dataset(
     db: Session = Depends(get_db),
 ):
     """
-    Create a dataset configuration. A DOWNLOAD job is automatically queued to
-    pre-fetch PMIDs and abstracts for faster subsequent analysis.
+    Create a dataset configuration (a saved query). Nothing is pre-downloaded:
+    abstracts are fetched live from the internal PubMed mirror when an analysis
+    job runs. Set `force_refresh=true` to drop any cached PMID list for this
+    query so the next analysis re-runs the search.
 
     `source_type` options: `pubtator3`, `pubmed`, `qwen_retriever`, `txt_file`
     """
@@ -156,63 +126,11 @@ def v1_create_dataset(
         owner_id=project.owner_id,
     )
     db.add(new_config)
-
-    existing_job = None
-    if not body.force_refresh:
-        existing_job = (
-            db.query(job_model.Job)
-            .filter(
-                job_model.Job.project_id == project.id,
-                job_model.Job.job_type == job_model.JobType.DOWNLOAD,
-                job_model.Job.query_term == body.query,
-                job_model.Job.status.in_([
-                    job_model.JobStatus.COMPLETED,
-                    job_model.JobStatus.QUEUED,
-                    job_model.JobStatus.RUNNING,
-                ]),
-            )
-            .first()
-        )
-
-    job_name_prefix = "Force-Download" if body.force_refresh else "Pre-Download"
-    new_job = None
-    if not existing_job:
-        new_job = job_model.Job(
-            name=f"{job_name_prefix}: {body.name}",
-            project_id=project.id,
-            query_term=body.query,
-            hypothesis="N/A (Download Only Job)",
-            max_articles=float("inf"),
-            owner_id=project.owner_id,
-            status=job_model.JobStatus.QUEUED,
-            job_type=job_model.JobType.DOWNLOAD,
-            source_type=body.source_type,
-            openai_api_key="none",
-            openai_model="none",
-            openai_base_url="none",
-            system_prompt="none",
-            llm_concurrency_limit=1,
-            llm_temperature=0.0,
-        )
-        db.add(new_job)
-
+    if body.force_refresh and body.query:
+        db.query(QueryCache).filter(QueryCache.query_term == body.query).delete()
     db.commit()
     db.refresh(new_config)
-
-    ref_job = existing_job or new_job
-    return {
-        "id": new_config.id,
-        "project_id": new_config.project_id,
-        "owner_id": new_config.owner_id,
-        "created_at": new_config.created_at,
-        "name": new_config.name,
-        "source_type": new_config.source_type,
-        "query": new_config.query,
-        "is_downloaded": bool(ref_job and ref_job.status == job_model.JobStatus.COMPLETED),
-        "download_job_id": ref_job.id if ref_job else None,
-        "download_job_status": ref_job.status if ref_job else None,
-        "progress_text": ref_job.progress_text if ref_job else None,
-    }
+    return new_config
 
 
 @router.put("/datasets/{config_id}", response_model=DatasetConfigResponse, summary="Update dataset config")
@@ -232,10 +150,7 @@ def v1_update_dataset(
     cfg.project_id = project.id
     db.commit()
     db.refresh(cfg)
-    return {"id": cfg.id, "project_id": cfg.project_id, "owner_id": cfg.owner_id,
-            "created_at": cfg.created_at, "name": cfg.name, "source_type": cfg.source_type,
-            "query": cfg.query, "is_downloaded": False, "download_job_id": None,
-            "download_job_status": None, "progress_text": None}
+    return cfg
 
 
 @router.delete("/datasets/{config_id}", summary="Delete dataset config")
@@ -250,18 +165,6 @@ def v1_delete_dataset(
     if not cfg:
         raise HTTPException(status_code=404, detail="Dataset config not found")
 
-    related_jobs = db.query(job_model.Job).filter(
-        job_model.Job.project_id == project.id,
-        job_model.Job.query_term == cfg.query,
-        job_model.Job.job_type == job_model.JobType.DOWNLOAD,
-    ).all()
-    for j in related_jobs:
-        if j.status == job_model.JobStatus.RUNNING and j.container_id:
-            try:
-                docker_service.stop_job(j.container_id)
-            except Exception:
-                pass
-        db.delete(j)
 
     if cfg.query:
         db.query(QueryCache).filter(QueryCache.query_term == cfg.query).delete()
@@ -271,17 +174,16 @@ def v1_delete_dataset(
     return {"message": "Deleted"}
 
 
-@router.post("/datasets/{config_id}/pre-download", summary="Trigger dataset pre-download")
-def v1_predownload_dataset(
+@router.post("/datasets/{config_id}/refresh-cache", summary="Clear dataset query cache")
+def v1_refresh_dataset_cache(
     config_id: int,
-    force_refresh: bool = Query(False, description="Bypass cache and re-fetch PMIDs from the retriever"),
     project: Project = Depends(_resolve_project),
     db: Session = Depends(get_db),
 ):
-    """Queue a job that downloads all PMIDs/abstracts for this dataset query.
-
-    Set `force_refresh=true` to bypass the PMID cache and re-fetch from the
-    retriever (useful after the retriever index is updated).
+    """Drop the cached query -> PMID list for this dataset so the next analysis
+    job re-runs the search (e.g. after the retriever index is updated or the
+    retrieval limit changes). Abstracts always come live from the PubMed
+    mirror, so this PMID list is the only cache a dataset has.
     """
     cfg = db.query(DatasetConfig).filter(
         DatasetConfig.id == config_id, DatasetConfig.project_id == project.id
@@ -289,28 +191,11 @@ def v1_predownload_dataset(
     if not cfg:
         raise HTTPException(status_code=404, detail="Dataset config not found")
 
-    job_name_prefix = "Force-Download" if force_refresh else "Pre-Download"
-    new_job = job_model.Job(
-        name=f"{job_name_prefix}: {cfg.name}",
-        project_id=project.id,
-        query_term=cfg.query,
-        hypothesis="N/A (Download Only Job)",
-        max_articles=float("inf"),
-        owner_id=project.owner_id,
-        status=job_model.JobStatus.QUEUED,
-        job_type=job_model.JobType.DOWNLOAD,
-        source_type=cfg.source_type,
-        openai_api_key="none",
-        openai_model="none",
-        openai_base_url="none",
-        system_prompt="none",
-        llm_concurrency_limit=1,
-        llm_temperature=0.0,
-    )
-    db.add(new_job)
+    deleted = 0
+    if cfg.query:
+        deleted = db.query(QueryCache).filter(QueryCache.query_term == cfg.query).delete()
     db.commit()
-    db.refresh(new_job)
-    return {"message": "Pre-download job queued", "job_id": new_job.id}
+    return {"message": "Query cache cleared", "cleared": bool(deleted)}
 
 
 # ── Model Configs ──────────────────────────────────────────────────────────────

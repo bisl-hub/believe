@@ -1,6 +1,5 @@
 import { useState, useMemo } from 'react'
 import { useMutation, useQuery, useQueryClient } from 'react-query'
-import { useNavigate } from 'react-router-dom'
 import api from '../lib/axios'
 import Modal from '../components/Modal'
 import Pagination from '../components/Pagination'
@@ -10,25 +9,8 @@ const PAGE_SIZE = 20
 
 export default function Datasets() {
     const queryClient = useQueryClient()
-    const navigate = useNavigate()
     const { currentProject } = useProject()
 
-    const formatProgress = (text: string) => {
-        if (!text) return '';
-        let clean = text.replace(/^[\d-]+\s[\d:,]+\s(?:INFO|WARN|ERROR|DEBUG)\s/, '').trim();
-
-        const regex = /^(?:\[(.*?)\]\s+)?(.*?)(?::\s*|\s+)\d+\/\d+\s*\(([\d.]+)%\)(?:\s*-\s*([\d.]+)\s*it\/s)?/;
-        const match = clean.match(regex);
-
-        if (match) {
-            const prefix = match[1] ? `[${match[1]}] ` : '';
-            const name = match[2].trim();
-            const percent = Math.floor(parseFloat(match[3]));
-            const speed = match[4] ? ` (${parseFloat(match[4]).toFixed(1)} it/s)` : '';
-            return `${prefix}${name}: ${percent}%${speed}`;
-        }
-        return clean;
-    }
 
     const [editingDsId, setEditingDsId] = useState<number | null>(null)
     const [dsName, setDsName] = useState('')
@@ -203,11 +185,11 @@ export default function Datasets() {
         onSuccess: () => queryClient.invalidateQueries('datasetConfigs')
     })
 
-    // Force a fresh download, bypassing the query/result cache. Use this to
-    // re-fetch a dataset whose previous download is stale (e.g. it was capped
-    // at the old retrieval limit).
-    const { mutate: forceDownloadDs, isLoading: isForcing } = useMutation(async (id: number) => {
-        return await api.post(`/configs/datasets/${id}/force_download`)
+    // Drop the cached query -> PMID list so the next analysis job re-runs the
+    // search (e.g. after a retriever index update or a changed retrieval
+    // limit). Abstracts always come live from the PubMed mirror.
+    const { mutate: refreshCacheDs, isLoading: isRefreshing } = useMutation(async (id: number) => {
+        return await api.post(`/configs/datasets/${id}/refresh-cache`)
     }, {
         onSuccess: () => queryClient.invalidateQueries('datasetConfigs')
     })
@@ -395,46 +377,12 @@ export default function Datasets() {
                         {pagedDatasets.map((c: any) => (
                             <div
                                 key={c.id}
-                                onClick={() => c.download_job_id ? navigate(`/${currentProject?.id}/jobs/${c.download_job_id}`) : null}
-                                className={`bg-white p-6 rounded-xl border border-slate-200 flex justify-between items-center min-w-0 shadow-sm transition-all ${c.download_job_id ? 'cursor-pointer hover:border-blue-400' : ''}`}
+                                className="bg-white p-6 rounded-xl border border-slate-200 flex justify-between items-center min-w-0 shadow-sm"
                             >
                                 <div className="overflow-hidden min-w-0 flex-1">
                                     <h4 className="font-semibold truncate" title={c.name}>{c.name}</h4>
                                     <div className="flex items-center space-x-2 mb-1">
                                         <span className="px-3 py-1 rounded text-xs font-bold uppercase bg-slate-100 text-slate-500">{c.source_type}</span>
-
-                                        {c.is_downloaded || c.download_job_status === 'completed' ? (
-                                            <span className="px-3 py-1 rounded text-xs font-bold uppercase bg-green-100 text-green-700">
-                                                DOWNLOADED
-                                            </span>
-                                        ) : c.download_job_status === 'running' ? (
-                                            <div className="flex flex-col items-start gap-1">
-                                                <div className="flex items-center space-x-2">
-                                                    <span className="px-3 py-1 rounded text-xs font-bold uppercase bg-blue-100 text-blue-700 animate-pulse flex items-center gap-1.5">
-                                                        <svg className="animate-spin h-4 w-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                                                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                                                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                                                        </svg>
-                                                        DOWNLOADING...
-                                                    </span>
-                                                </div>
-                                                {c.progress_text && (
-                                                    <span className="text-xs text-blue-600 bg-blue-50 px-3 py-1 rounded border border-blue-100 font-mono">
-                                                        {formatProgress(c.progress_text)}
-                                                    </span>
-                                                )}
-                                            </div>
-                                        ) : c.download_job_status === 'failed' ? (
-                                            <span className="px-3 py-1 rounded text-xs font-bold uppercase bg-red-100 text-red-700">
-                                                FAILED
-                                            </span>
-                                        ) : (
-                                            <div className="flex items-center space-x-2">
-                                                <span className="px-3 py-1 rounded text-xs font-bold uppercase bg-slate-100 text-slate-500 animate-pulse">
-                                                    QUEUED
-                                                </span>
-                                            </div>
-                                        )}
                                     </div>
                                     <p className="text-sm text-slate-500 truncate" title={c.query}>
                                         Query/Data: {c.source_type === 'qwen_retriever' ? (
@@ -456,16 +404,16 @@ export default function Datasets() {
                                     <button
                                         onClick={(e) => {
                                             e.stopPropagation();
-                                            if (confirm('Re-download this dataset from scratch? This bypasses the cache and re-fetches all articles for the query.')) {
-                                                forceDownloadDs(c.id);
+                                            if (confirm('Clear the cached PMID list for this dataset? The next analysis job will re-run the search.')) {
+                                                refreshCacheDs(c.id);
                                             }
                                         }}
-                                        disabled={isForcing || c.download_job_status === 'running' || c.download_job_status === 'queued'}
+                                        disabled={isRefreshing}
                                         className="text-sm px-4 py-2 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg hover:bg-amber-100 font-medium z-10 relative transition-colors flex items-center gap-1.5 shadow-sm whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
-                                        title="Re-download from scratch, ignoring cached results"
+                                        title="Clear the cached search results so the next analysis re-runs the query"
                                     >
                                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
-                                        Re-download
+                                        Refresh cache
                                     </button>
                                     <button onClick={(e) => { e.stopPropagation(); handleEdit(c); }} className="text-sm px-4 py-2 bg-slate-50 text-slate-600 border border-slate-200 rounded-lg hover:bg-slate-100 hover:text-blue-600 font-medium z-10 relative transition-colors flex items-center gap-1.5 shadow-sm whitespace-nowrap">
                                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>

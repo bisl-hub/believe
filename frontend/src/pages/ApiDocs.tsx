@@ -189,23 +189,21 @@ print(project["name"])   # → "api test project"`,
         endpoints: [
             {
                 method: 'GET', path: '/api/v1/datasets', summary: 'List dataset configs',
-                description: 'Returns all saved dataset configs with their current download status.',
+                description: 'Returns all saved dataset configs. A dataset is a saved query — abstracts are fetched live from the internal PubMed mirror when an analysis job runs.',
                 response: JSON.stringify([
                     { id: 88, name: 'DA & SZ — Qwen Semantic (n=1000)', source_type: 'qwen_retriever',
-                      query: '{"q": "dopamine neurotransmission schizophrenia nucleus accumbens caudate", "n": 1000}',
-                      is_downloaded: true, download_job_id: 445, download_job_status: 'completed', progress_text: null }
+                      query: '{"q": "dopamine neurotransmission schizophrenia nucleus accumbens caudate", "n": 1000}' }
                 ], null, 2),
                 python: `${PY_SETUP}
 
 datasets = requests.get(f"{BASE_URL}/datasets", headers=HEADERS).json()
 for d in datasets:
-    status = "✓ ready" if d["is_downloaded"] else f"⏳ {d['download_job_status']}"
-    print(f"[{d['id']}] {d['name']}  {status}")`,
+    print(f"[{d['id']}] {d['name']}  ({d['source_type']})")`,
                 curl: `curl -H "X-Api-Key: blv_your_key_here" ${BASE_URL}/datasets`,
             },
             {
                 method: 'POST', path: '/api/v1/datasets', summary: 'Create dataset config',
-                description: `Save a new dataset config. A DOWNLOAD job is queued automatically to pre-cache all matching PMIDs and abstracts.
+                description: `Save a new dataset config (a saved query). Nothing is pre-downloaded — abstracts are fetched live from the internal PubMed mirror when an analysis job runs.
 
 ── qwen_retriever (권장) ─────────────────────────────────────────────
   자연어로 의미 기반 검색. query는 아래 형식의 JSON 문자열로 전달:
@@ -231,10 +229,9 @@ for d in datasets:
   사용 가능한 모델 목록: GET /api/configs/qwen-models
 
 ── force_refresh ────────────────────────────────────────────────────
-  false (기본): 같은 query로 이미 completed/queued/running 잡이 있으면 재사용
-  true: 기존 잡 무시하고 새 Force-Download 잡을 즉시 큐에 올림
-        PMID 캐시도 우회해 retriever에서 새로 가져옴
-        → qwen_retriever 인덱스 갱신 후 재다운로드할 때 사용`,
+  false (기본): 이 query의 캐시된 PMID 목록이 있으면 그대로 사용
+  true: 캐시된 PMID 목록을 지워 다음 분석 잡이 retriever에서 새로 검색
+        → qwen_retriever 인덱스 갱신·검색 한도(n) 변경 후 사용`,
                 body: JSON.stringify({
                     name: 'DA & SZ — Qwen Semantic (n=1000)',
                     source_type: 'qwen_retriever',
@@ -244,7 +241,6 @@ for d in datasets:
                 response: JSON.stringify({
                     id: 88, name: 'DA & SZ — Qwen Semantic (n=1000)', source_type: 'qwen_retriever',
                     query: '{"q": "dopamine neurotransmission schizophrenia nucleus accumbens caudate", "n": 1000}',
-                    is_downloaded: false, download_job_id: 445, download_job_status: 'queued',
                     created_at: '2026-04-28T06:43:47Z',
                 }, null, 2),
                 python: `${PY_SETUP}
@@ -259,23 +255,22 @@ qwen_query = json.dumps({
     # "end_date":   "2024-12-31",
 })
 
-# 일반 생성 (캐시 재사용)
+# 일반 생성 (캐시된 PMID 목록이 있으면 재사용)
 dataset = requests.post(f"{BASE_URL}/datasets", headers=HEADERS, json={
     "name":        "DA & SZ — Qwen Semantic (n=1000)",
     "source_type": "qwen_retriever",
     "query":       qwen_query,
 }).json()
 
-# qwen_retriever 인덱스 갱신 후 강제 재다운로드
+# qwen_retriever 인덱스 갱신·한도 변경 후: 캐시된 PMID 목록을 지우고 새로 검색
 # dataset = requests.post(f"{BASE_URL}/datasets", headers=HEADERS, json={
 #     "name":          "DA & SZ — Qwen Semantic (n=1000)",
 #     "source_type":   "qwen_retriever",
 #     "query":         qwen_query,
-#     "force_refresh": True,   # 기존 잡·캐시 무시하고 retriever에서 새로 가져옴
+#     "force_refresh": True,   # 캐시된 PMID 목록 삭제 → 다음 분석이 retriever 재검색
 # }).json()
 
-print(f"Dataset {dataset['id']} created")
-print(f"Download job {dataset['download_job_id']} is {dataset['download_job_status']}")`,
+print(f"Dataset {dataset['id']} created")`,
                 curl: String.raw`# 일반 생성
 curl -X POST ${BASE_URL}/datasets \
   -H "X-Api-Key: blv_your_key_here" \
@@ -286,7 +281,7 @@ curl -X POST ${BASE_URL}/datasets \
     "query": "{\"q\": \"dopamine neurotransmission schizophrenia nucleus accumbens caudate\", \"n\": 1000}"
   }'
 
-# retriever 인덱스 갱신 후 강제 재다운로드
+# retriever 인덱스 갱신 후: 캐시된 PMID 목록을 지우고 새로 검색
 curl -X POST ${BASE_URL}/datasets \
   -H "X-Api-Key: blv_your_key_here" \
   -H "Content-Type: application/json" \
@@ -298,44 +293,23 @@ curl -X POST ${BASE_URL}/datasets \
   }'`,
             },
             {
-                method: 'POST', path: '/api/v1/datasets/{config_id}/pre-download', summary: 'Trigger pre-download',
-                description: `다운로드 전용 job을 큐에 올립니다. 데이터셋 생성 시 자동으로 큐에 올라가지만, 수동으로 재다운로드가 필요할 때 사용합니다.
+                method: 'POST', path: '/api/v1/datasets/{config_id}/refresh-cache', summary: 'Clear dataset query cache',
+                description: `이 데이터셋 query의 캐시된 PMID 목록을 지웁니다. 다음 분석 잡이 retriever에서 새로 검색합니다.
 
-force_refresh=true: PMID 캐시를 무시하고 retriever에서 새로 가져옵니다.
-qwen_retriever 인덱스가 업데이트된 경우 이 옵션을 사용하세요.`,
+초록은 항상 내부 PubMed mirror에서 실시간으로 가져오므로, 데이터셋이 가진 캐시는 이 PMID 목록 하나뿐입니다.
+qwen_retriever 인덱스가 갱신됐거나 검색 한도(n)를 바꾼 뒤 사용하세요.`,
                 params: [
                     { name: 'config_id', type: 'integer', required: true, description: 'Dataset config ID' },
-                    { name: 'force_refresh', type: 'boolean', description: 'true이면 PMID 캐시를 우회하고 retriever에서 새로 가져옴 (qwen_retriever 인덱스 갱신 후 사용)', default: 'false' },
                 ],
-                response: JSON.stringify({ message: 'Pre-download job queued', job_id: 445 }, null, 2),
+                response: JSON.stringify({ message: 'Query cache cleared', cleared: true }, null, 2),
                 python: `${PY_SETUP}
-import time
 
 DATASET_ID = 88
 
-# 일반 재다운로드 (캐시 사용)
-# r = requests.post(f"{BASE_URL}/datasets/{DATASET_ID}/pre-download", headers=HEADERS).json()
-
-# qwen_retriever 인덱스 갱신 후 강제 재다운로드 (캐시 무시)
-r = requests.post(f"{BASE_URL}/datasets/{DATASET_ID}/pre-download",
-                  headers=HEADERS,
-                  params={"force_refresh": True}).json()
-dl_job_id = r["job_id"]
-print(f"Download job {dl_job_id} queued")
-
-# 완료될 때까지 대기
-while True:
-    job = requests.get(f"{BASE_URL}/jobs/{dl_job_id}", headers=HEADERS).json()
-    print(f"  [{job['status']}]  {job.get('progress_text') or ''}")
-    if job["status"] in ("completed", "failed", "stopped"):
-        break
-    time.sleep(10)`,
-                curl: `# 일반 재다운로드
-curl -X POST ${BASE_URL}/datasets/88/pre-download \\
-  -H "X-Api-Key: blv_your_key_here"
-
-# 캐시 무시하고 강제 재다운로드 (retriever 인덱스 갱신 후)
-curl -X POST "${BASE_URL}/datasets/88/pre-download?force_refresh=true" \\
+# 캐시된 PMID 목록 삭제 → 다음 분석 잡이 retriever에서 재검색
+r = requests.post(f"{BASE_URL}/datasets/{DATASET_ID}/refresh-cache", headers=HEADERS).json()
+print(r)   # {'message': 'Query cache cleared', 'cleared': True}`,
+                curl: `curl -X POST ${BASE_URL}/datasets/88/refresh-cache \\
   -H "X-Api-Key: blv_your_key_here"`,
             },
             {
@@ -370,7 +344,7 @@ requests.put(f"{BASE_URL}/datasets/88", headers=HEADERS, json={
             },
             {
                 method: 'DELETE', path: '/api/v1/datasets/{config_id}', summary: 'Delete dataset config',
-                description: 'Removes the config, stops any running download jobs, and clears the query cache so a new dataset will re-fetch from scratch.',
+                description: 'Removes the config and clears its cached PMID list, so a re-created dataset re-runs the search from scratch.',
                 params: [{ name: 'config_id', type: 'integer', required: true, description: 'Dataset config ID to delete' }],
                 response: JSON.stringify({ message: 'Deleted' }, null, 2),
                 python: `${PY_SETUP}
@@ -537,7 +511,7 @@ requests.delete(f"{BASE_URL}/analysis-configs/1", headers=HEADERS)`,
         id: 'jobs',
         title: 'Jobs',
         icon: <Zap size={18} />,
-        description: 'Create and monitor hypothesis-validation analysis jobs. Each job searches PubMed via qwen_retriever, downloads abstracts, and evaluates them with an LLM.',
+        description: 'Create and monitor hypothesis-validation analysis jobs. Each job resolves PMIDs (qwen_retriever / pubtator3 / pubmed), fetches abstracts from the internal PubMed mirror, and evaluates them with an LLM.',
         endpoints: [
             {
                 method: 'POST', path: '/api/v1/jobs', summary: 'Create analysis job',

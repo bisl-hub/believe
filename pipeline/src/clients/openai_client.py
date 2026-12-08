@@ -13,6 +13,12 @@ OPENAI_MODEL = os.getenv("OPENAI_MODEL", "openai/gpt-oss-120b")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11433/v1")
 LLM_CONCURRENCY_LIMIT = int(os.getenv("LLM_CONCURRENCY_LIMIT", "1024"))
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.0"))
+# Harmony (gpt-oss) message layout. Dynamo's renderer drops one of `system` /
+# `developer` when both are present, silently losing the reviewer instructions.
+# Merging them into a single `system` message renders identically on vLLM and
+# correctly on Dynamo, so it is the safe default. Set to 0 to keep the legacy
+# separate system+developer form.
+LLM_HARMONY_MERGE_SYSTEM = os.getenv("LLM_HARMONY_MERGE_SYSTEM", "1").lower() not in ("0", "false", "no")
 
 SUPPORTED_VERDICTS = ("support", "reject", "neutral")
 
@@ -89,20 +95,27 @@ def evaluate_articles_with_llm(hypothesis: str, articles: Sequence[Article]) -> 
         for article in articles:
             # Apply OpenAI Harmony Format specifically for gpt-oss-120b
             if OPENAI_MODEL == "openai/gpt-oss-120b" or "gpt-oss" in OPENAI_MODEL:
-                messages = [
-                    {
-                        "role": "system",
-                        "content": "You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: 2026-03-05\n\nReasoning: high\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message."
-                    },
-                    {
-                        "role": "developer",
-                        "content": f"# Instructions\n\n{LLM_SYSTEM_PROMPT}"
-                    },
-                    {
-                        "role": "user",
-                        "content": _build_llm_user_prompt(hypothesis, article)
-                    }
-                ]
+                harmony_header = (
+                    "You are ChatGPT, a large language model trained by OpenAI.\n"
+                    "Knowledge cutoff: 2024-06\nCurrent date: 2026-03-05\n\n"
+                    "Reasoning: high\n\n"
+                    "# Valid channels: analysis, commentary, final. Channel must be included for every message."
+                )
+                instructions = f"# Instructions\n\n{LLM_SYSTEM_PROMPT}"
+                user_msg = {"role": "user", "content": _build_llm_user_prompt(hypothesis, article)}
+                if LLM_HARMONY_MERGE_SYSTEM:
+                    # Single system message: works on both vLLM and Dynamo.
+                    messages = [
+                        {"role": "system", "content": f"{harmony_header}\n\n{instructions}"},
+                        user_msg,
+                    ]
+                else:
+                    # Legacy separate system + developer (vLLM only; Dynamo drops one).
+                    messages = [
+                        {"role": "system", "content": harmony_header},
+                        {"role": "developer", "content": instructions},
+                        user_msg,
+                    ]
             else:
                 messages = [
                     {"role": "system", "content": LLM_SYSTEM_PROMPT},

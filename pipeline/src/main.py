@@ -1,5 +1,6 @@
 import argparse
 import os
+import sys
 import resource
 import socket
 import csv
@@ -13,10 +14,9 @@ from typing import List, Dict, Sequence
 from urllib.parse import urlparse
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.dialects.postgresql import insert
 
 from src.utils.logging import log, setup_logging
-from src.models.data import ArticleEvaluation, JobResult, Job, Base, QueryCache, ArticleCache, Article
+from src.models.data import ArticleEvaluation, JobResult, Job, Base, QueryCache
 from src.clients.pubtator import LiteratureClient
 from src.clients.openai_client import evaluate_articles_with_llm, OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_API_KEY
 
@@ -148,17 +148,14 @@ def write_results_db(evaluations: List[ArticleEvaluation], job_id: int, db_url: 
 
     raise last_exc
 
-def run_pipeline(query: str, hypothesis: str, source_type: str = "pubtator3", max_articles: float = float('inf'), max_articles_percent: float = None, pmids: List[str] = None, download_only: bool = False, force_refresh: bool = False):
+def run_pipeline(query: str, hypothesis: str, source_type: str = "pubtator3", max_articles: float = float('inf'), max_articles_percent: float = None, pmids: List[str] = None, force_refresh: bool = False):
     log.info("=" * 60)
     log.info("            [ BISL PIPELINE WORKER INITIATED ]")
     log.info("=" * 60)
     
     # --- 1. MODE & SOURCE ---
     log.info("\n=== [1] MODE & SOURCE ===")
-    if download_only:
-        log.info(f" ╰─ Mode: [ DOWNLOAD ONLY ] (LLM Evaluation Skipped)")
-    else:
-        log.info(f" ╰─ Mode: [ EVALUATION ] (Fetch + LLM Evaluation)")
+    log.info(f" ╰─ Mode: [ EVALUATION ] (Fetch + LLM Evaluation)")
     
     if source_type == 'txt_file':
         log.info(f" ╰─ Source: [ TXT FILE ] (Direct PMID List)")
@@ -183,22 +180,19 @@ def run_pipeline(query: str, hypothesis: str, source_type: str = "pubtator3", ma
     else:
         log.info(f" ╰─ Target Quantity: Unlimited (All Matches)")
         
-    if not download_only:
-        log.info(f" ╰─ LLM Model Parameter: {OPENAI_MODEL}")
-        log.info(f" ╰─ LLM Endpoint URL: {OPENAI_BASE_URL}")
-        log.info(f" ╰─ LLM API Key: {'[PROVIDED: **********]' if OPENAI_API_KEY else '[NOT PROVIDED]'}")
-        
-        try:
-            hostname = urlparse(OPENAI_BASE_URL).hostname
-            if hostname:
-                resolved_ip = socket.gethostbyname(hostname)
-                log.info(f"     └─ Network Resolution: {hostname} -> {resolved_ip}")
-        except Exception as e:
-            pass
+    log.info(f" ╰─ LLM Model Parameter: {OPENAI_MODEL}")
+    log.info(f" ╰─ LLM Endpoint URL: {OPENAI_BASE_URL}")
+    log.info(f" ╰─ LLM API Key: {'[PROVIDED: **********]' if OPENAI_API_KEY else '[NOT PROVIDED]'}")
 
-        log.info(" ╰─ LLM Connectivity Check: (Delegated to Go Worker)")
-    else:
-        log.info(" ╰─ LLM Config: IGNORED (Running in Download-Only Mode)")
+    try:
+        hostname = urlparse(OPENAI_BASE_URL).hostname
+        if hostname:
+            resolved_ip = socket.gethostbyname(hostname)
+            log.info(f"     └─ Network Resolution: {hostname} -> {resolved_ip}")
+    except Exception:
+        pass
+
+    log.info(" ╰─ LLM Connectivity Check: (Delegated to Go Worker)")
 
     # --- 3. DATA ACQUISITION & CACHE ---
     log.info("\n=== [3] DATA ACQUISITION & CACHE ===")
@@ -233,21 +227,9 @@ def run_pipeline(query: str, hypothesis: str, source_type: str = "pubtator3", ma
                         pmids = pmids[:int(max_articles)]
                         log.info(f"     └─ Limiting Target: Reduced to Top {int(max_articles)} PMIDs to satisfy user constraints.")
             
-            if pmids:
-                cached_articles = db.query(ArticleCache).filter(ArticleCache.pmid.in_(pmids)).all()
-                cached_pmids = {a.pmid for a in cached_articles}
-                
-                for a in cached_articles:
-                    articles.append(Article(pmid=a.pmid, title=a.title, abstract=a.abstract, year=a.year))
-                
-                missing_pmids = [p for p in pmids if p not in cached_pmids]
-                pmids = missing_pmids
-                if cached_articles:
-                    log.info(f" ╰─ DB Cache Hit (Abstract Level): Recovered {len(cached_articles)} full abstracts locally.")
-                if missing_pmids:
-                    log.info(f" ╰─ Cache Miss: {len(missing_pmids)} PMIDs are missing their abstracts locally.")
-                else:
-                    log.info(f" ╰─ 100% Cache Match: All requested abstracts found in local DB. Network payload minimized.")
+            # Abstracts are fetched live from the local PubMed mirror (fast and
+            # complete), so no believe-side article cache is consulted here.
+            # Only the query -> PMID list (QueryCache above) is cached.
         except Exception as e:
             log.warning(f" ╰─ DB Cache Error: Unexpected issue checking cache -> {e}")
         finally:
@@ -289,40 +271,12 @@ def run_pipeline(query: str, hypothesis: str, source_type: str = "pubtator3", ma
                 db.close()
             
     if pmids:
-        log.info(f" ╰─ Network Execution (Abstracts): Downloading {len(pmids)} missing abstracts from NCBI servers...")
+        log.info(f" ╰─ Network Execution (Abstracts): Fetching {len(pmids)} abstracts from the PubMed mirror...")
         with LiteratureClient() as client:
             new_articles = client.fetch_abstracts_via_pubmed(pmids)
             if new_articles:
                 articles.extend(new_articles)
-                log.info(f"     └─ Download Complete: {len(new_articles)} new abstracts saved to memory.")
-                
-                # Cache the fresh articles
-                if DB_URL:
-                    engine = create_engine(DB_URL)
-                    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-                    db = SessionLocal()
-                    try:
-                        records = [
-                            {"pmid": a.pmid, "title": a.title, "abstract": a.abstract, "year": a.year}
-                            for a in new_articles
-                        ]
-                        
-                        chunk_size = 10000
-                        for i in range(0, len(records), chunk_size):
-                            chunk = records[i:i + chunk_size]
-                            
-                            stmt = insert(ArticleCache).values(chunk)
-                            stmt = stmt.on_conflict_do_nothing(index_elements=['pmid'])
-                            
-                            db.execute(stmt)
-                            
-                        db.commit()
-                        log.info(f"     └─ Cache Sync: Saved up to {len(new_articles)} new articles to DB via Bulk Insert.")
-                    except Exception as e:
-                        db.rollback()
-                        log.warning(f"     └─ Cache Sync Bulk Error: {e}")
-                    finally:
-                        db.close()
+                log.info(f"     └─ Fetched {len(new_articles)} abstracts from the PubMed mirror.")
 
     log.info(f"\n[!] DATA ACQUISITION FINAL SCORE: Returning a total of {len(articles)} abstracts for next phase.")
     log.info("=" * 60)
@@ -331,38 +285,18 @@ def run_pipeline(query: str, hypothesis: str, source_type: str = "pubtator3", ma
         log.warning("No articles found to evaluate.")
         return
     
-    if download_only:
-        log.info(f"Skipping LLM Evaluation due to --download-only. Mapping {len(articles)} articles as 'downloaded'.")
-        evaluations = [
-            ArticleEvaluation(
-                pmid=a.pmid,
-                title=a.title,
-                abstract=a.abstract,
-                year=a.year,
-                verdict="downloaded",
-                confidence="High",
-                rationale="Article successfully downloaded and cached.",
-                hypothesis=hypothesis
-            ) for a in articles
-        ]
-    else:
-        evaluations = evaluate_articles_with_llm(hypothesis, articles)
-        
-        if not evaluations:
-            log.warning("Hypothesis evaluation produced no results.")
-            return
-        
-    if download_only:
-        counts = {"downloaded": len(evaluations)}
-        log.info(f"Results: Downloaded({counts['downloaded']})")
-    else:
-        counts = summarize_verdicts(evaluations)
-        log.info(f"Results: Support({counts['support']}) / Reject({counts['reject']}) / Neutral({counts['neutral']})")
+    evaluations = evaluate_articles_with_llm(hypothesis, articles)
+
+    if not evaluations:
+        log.warning("Hypothesis evaluation produced no results.")
+        return
+
+    counts = summarize_verdicts(evaluations)
+    log.info(f"Results: Support({counts['support']}) / Reject({counts['reject']}) / Neutral({counts['neutral']})")
     
     try:
         write_results_csv(evaluations, qwen_ranking=qwen_ranking)
-        if not download_only:
-            write_summary_figure(counts)
+        write_summary_figure(counts)
     except Exception as e:
         log.error(f"Failed to write results to files: {e}")
 
@@ -388,7 +322,6 @@ def main() -> None:
     parser.add_argument("--job-id", type=int, default=None, help="Job ID for DB logging")
     parser.add_argument("--db-url", type=str, default=None, help="Database URL")
     parser.add_argument("--pmids", type=str, default=None, help="Comma-separated list of PMIDs to process (skips PubTator search)")
-    parser.add_argument("--download-only", action="store_true", help="Skip LLM evaluation and only download/cache articles")
     parser.add_argument("--force-refresh", action="store_true", help="Bypass cache and force refresh PMIDs from network")
     
     args = parser.parse_args()
@@ -404,7 +337,14 @@ def main() -> None:
     if args.pmids:
         pmids_list = [p.strip() for p in args.pmids.split(",") if p.strip()]
 
-    run_pipeline(args.query, args.hypothesis, source_type=args.source_type, max_articles=args.max_articles, max_articles_percent=args.max_articles_percent, pmids=pmids_list, download_only=args.download_only, force_refresh=args.force_refresh)
+    run_pipeline(args.query, args.hypothesis, source_type=args.source_type, max_articles=args.max_articles, max_articles_percent=args.max_articles_percent, pmids=pmids_list, force_refresh=args.force_refresh)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        # Exit non-zero so the QueueManager marks the job FAILED (not COMPLETED)
+        # and the reason is visible in the job logs — e.g. the retriever /
+        # embedding service being down must never look like a successful run.
+        log.error(f"=== Pipeline FAILED: {type(e).__name__}: {e} ===")
+        sys.exit(1)

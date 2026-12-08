@@ -8,11 +8,17 @@ import random
 import re
 import os
 import xml.etree.ElementTree as ET
-from typing import Dict, List, Sequence, Union, Iterable
+from typing import Dict, List, Optional, Sequence, Union, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from ..models.data import Article
 from ..utils.logging import log, ProgressLogger
+
+
+class RetrieverError(RuntimeError):
+    """Raised when a PMID search backend (e.g. the Qwen retriever / its
+    embedding service) fails, so the job is marked FAILED instead of quietly
+    completing with zero results."""
 
 # Configuration
 PUBTATOR_SEARCH_URL = "https://www.ncbi.nlm.nih.gov/research/pubtator3-api/search/"
@@ -25,6 +31,24 @@ PUBMED_FETCH_CHUNK_SIZE = 200
 FETCH_THREAD_COUNT = int(os.getenv("FETCH_THREAD_COUNT", "8"))
 
 NCBI_MAX_REQUESTS_PER_SECOND = float(os.getenv("NCBI_MAX_REQUESTS_PER_SECOND", "3.0"))
+
+# Internal PubMed mirror (pubmed-mirror project). Abstracts are fetched from
+# here — it's local (no NCBI rate limits), covers ~all of PubMed, and is far
+# faster/more robust than eutils efetch. PMIDs the mirror doesn't have are
+# ignored (keeping the mirror complete, and abstracts correct, is the mirror's
+# job). NCBI efetch is used only when the mirror is unreachable. Set the URL
+# empty to disable the mirror and use NCBI exclusively.
+PUBMED_MIRROR_BASE_URL = os.getenv("PUBMED_MIRROR_BASE_URL", "http://host.docker.internal:8000").rstrip("/")
+PUBMED_MIRROR_TIMEOUT_SEC = float(os.getenv("PUBMED_MIRROR_TIMEOUT_SEC", "60.0"))
+# The mirror API is a single uvicorn process sharing Mongo with a sync job;
+# keep concurrency modest (recommended 8–16). With batch fetching this is
+# plenty.
+MIRROR_FETCH_THREAD_COUNT = int(os.getenv("MIRROR_FETCH_THREAD_COUNT", "12"))
+# The mirror's POST /articles/batch accepts up to 200 PMIDs per call.
+MIRROR_BATCH_SIZE = min(200, int(os.getenv("MIRROR_BATCH_SIZE", "200")))
+# Only the fields believe needs — drops the huge raw_xml, ~28x smaller payload.
+MIRROR_FETCH_FIELDS = "pmid,title,abstract,pub_date"
+
 QWEN_RETRIEVER_BASE_URL = os.getenv("QWEN_RETRIEVER_BASE_URL", "http://neuron.uiyunkim.com:8001")
 # Qwen retrieval can take very long for large `n`; allow up to 3 hours.
 QWEN_RETRIEVER_TIMEOUT_SEC = float(os.getenv("QWEN_RETRIEVER_TIMEOUT_SEC", "10800.0"))
@@ -194,8 +218,11 @@ class LiteratureClient:
 
             resp = self._request("GET", qwen_url, params=params, timeout=QWEN_RETRIEVER_TIMEOUT_SEC)
             if not resp or resp.status_code != 200:
-                log.warning("Qwen-Retriever search failed. Returning empty list.")
-                return []
+                status = resp.status_code if resp is not None else "no response (request failed after retries)"
+                detail = resp.text[:300] if resp is not None else "the retriever/embedding service was unreachable"
+                # Fail the job with a clear reason rather than returning [] and
+                # completing as if it succeeded with zero results.
+                raise RetrieverError(f"Qwen-Retriever search failed (HTTP {status}): {detail}")
 
             results = resp.json()
             pmids = []
@@ -213,9 +240,14 @@ class LiteratureClient:
 
             log.info(f"Qwen-Retriever Search: Collected {len(pmids)} unique PMIDs (with rank/score).")
             return pmids
+        except RetrieverError:
+            # Already a clear failure — propagate so the job is marked FAILED.
+            raise
         except Exception as e:
+            # Any other unexpected error is still a real failure, not a
+            # zero-result success: surface it instead of returning [].
             log.error(f"Error connecting to Qwen-Retriever: {e}")
-            return []
+            raise RetrieverError(f"Qwen-Retriever search error: {e}") from e
 
     def _fetch_search_page(self, query: str, page: int) -> List[str]:
         params = {"text": query, "page": page, "size": PUBTATOR_PAGE_SIZE, "format": "json"}
@@ -454,6 +486,115 @@ class LiteratureClient:
         return []
 
     def fetch_abstracts_via_pubmed(self, pmids: Sequence[str]) -> List[Article]:
+        """Fetch abstracts from the local PubMed mirror.
+
+        PMIDs the mirror doesn't have are simply ignored — keeping the mirror
+        complete is the mirror's job, not ours. NCBI eutils is used only as a
+        whole-run fallback when the mirror is unreachable, so a mirror outage
+        doesn't silently yield zero abstracts.
+        """
+        pmids = list(pmids)
+        if not pmids:
+            return []
+
+        if PUBMED_MIRROR_BASE_URL and self._mirror_available():
+            articles, missing = self.fetch_abstracts_via_mirror(pmids)
+            if missing:
+                log.info(f"     └─ {len(missing)} PMIDs not in mirror — ignored (mirror coverage is the mirror's responsibility).")
+            log.info(f"     └─ Mirror: {len(articles)} abstracts fetched.")
+            return articles
+
+        if PUBMED_MIRROR_BASE_URL:
+            log.warning("     └─ PubMed mirror unreachable; falling back to NCBI efetch for this run.")
+        return self._fetch_abstracts_via_ncbi(pmids)
+
+    def _mirror_available(self) -> bool:
+        try:
+            resp = self._client.get(f"{PUBMED_MIRROR_BASE_URL}/health",
+                                    timeout=httpx.Timeout(5.0))
+            return resp.status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def fetch_abstracts_via_mirror(self, pmids: Sequence[str]) -> tuple:
+        """Return (articles found in the mirror, list of PMIDs the mirror lacks).
+
+        Uses the mirror's batch endpoint (up to 200 PMIDs/call) with a field
+        projection, so this is a handful of small requests rather than one call
+        per PMID.
+        """
+        articles: List[Article] = []
+        missing: List[str] = []
+        pmids = list(pmids)
+        chunks = list(_chunked(pmids, MIRROR_BATCH_SIZE))
+        log.info(f"Fetching abstracts for {len(pmids)} PMIDs from PubMed mirror in {len(chunks)} batches (Threads: {MIRROR_FETCH_THREAD_COUNT})")
+        logger = ProgressLogger(total=len(chunks), desc="[2/3] Fetching Abstracts (mirror)")
+
+        with ThreadPoolExecutor(max_workers=MIRROR_FETCH_THREAD_COUNT) as executor:
+            future_to_chunk = {executor.submit(self._fetch_mirror_batch, c): c for c in chunks}
+            for future in as_completed(future_to_chunk):
+                chunk = future_to_chunk[future]
+                try:
+                    batch_articles, batch_missing = future.result()
+                except Exception as e:
+                    log.warning(f"     └─ Mirror batch raised {type(e).__name__}; treating {len(chunk)} PMIDs as unavailable.")
+                    batch_articles, batch_missing = [], list(chunk)
+                articles.extend(batch_articles)
+                missing.extend(batch_missing)
+                logger.update(1)
+
+        return articles, missing
+
+    def _fetch_mirror_batch(self, chunk: Sequence[str]) -> tuple:
+        """POST one batch to the mirror. Returns (articles, missing_pmids).
+
+        Transient failures (network / 5xx) are retried a few times; if the
+        batch still can't be fetched those PMIDs are reported as missing (and
+        thus ignored) rather than silently lost — a warning is logged.
+        """
+        url = f"{PUBMED_MIRROR_BASE_URL}/articles/batch"
+        payload = {"pmids": list(chunk), "fields": MIRROR_FETCH_FIELDS}
+        for attempt in range(1, 4):
+            try:
+                resp = self._client.post(url, json=payload,
+                                         timeout=httpx.Timeout(PUBMED_MIRROR_TIMEOUT_SEC))
+                if resp.status_code == 200:
+                    data = resp.json()
+                    articles = [a for a in (self._article_from_mirror_doc(d)
+                                            for d in data.get("articles", [])) if a is not None]
+                    missing = [str(p) for p in (data.get("missing") or [])]
+                    return articles, missing
+                if resp.status_code < 500:
+                    # 4xx won't succeed on retry (e.g. 422 malformed request).
+                    log.warning(f"     └─ Mirror batch HTTP {resp.status_code}: {resp.text[:120]}")
+                    return [], list(chunk)
+            except httpx.HTTPError:
+                pass
+            if attempt < 3:
+                time.sleep(1.5 * attempt)
+        log.warning(f"     └─ Mirror batch failed after retries for {len(chunk)} PMIDs; ignoring them.")
+        return [], list(chunk)
+
+    @staticmethod
+    def _article_from_mirror_doc(doc: Dict) -> Optional[Article]:
+        pmid = str(doc.get("pmid") or doc.get("_id") or "").strip()
+        if not pmid:
+            return None
+        title = (doc.get("title") or "").strip()
+        # Use the mirror's `abstract` field directly. Its completeness (incl.
+        # structured multi-section abstracts) is the mirror's responsibility.
+        abstract = (doc.get("abstract") or "").strip()
+        year = ""
+        pub_date = doc.get("pub_date")
+        if isinstance(pub_date, str):
+            m = re.search(r"\d{4}", pub_date)
+            if m:
+                year = m.group(0)
+        if pmid and (title or abstract):
+            return Article(pmid=pmid, title=title, abstract=abstract, year=year)
+        return None
+
+    def _fetch_abstracts_via_ncbi(self, pmids: Sequence[str]) -> List[Article]:
         articles: List[Article] = []
         if not pmids:
             return articles
@@ -466,10 +607,10 @@ class LiteratureClient:
 
         with ThreadPoolExecutor(max_workers=FETCH_THREAD_COUNT) as executor:
             future_to_chunk = {
-                executor.submit(self._fetch_pubmed_chunk, chunk): chunk 
+                executor.submit(self._fetch_pubmed_chunk, chunk): chunk
                 for chunk in chunks
             }
-            
+
             for future in as_completed(future_to_chunk):
                 try:
                     chunk_articles = future.result()
@@ -477,7 +618,7 @@ class LiteratureClient:
                 except Exception as e:
                     log.warning(f"Failed to fetch a chunk: {e}")
                 logger.update(1)
-        
+
         return articles
 
     @staticmethod

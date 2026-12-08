@@ -195,7 +195,7 @@ export default function Analysis() {
 
   const { data: jobsData, isLoading, error } = useQuery(['jobs', page, currentProject?.id], async () => {
     if (!currentProject) return { items: [], total: 0, pages: 1 }
-    const res = await api.get('/jobs', { params: { project_id: currentProject.id, page, limit: 10 } })
+    const res = await api.get('/jobs', { params: { project_id: currentProject.id, page, limit: 25 } })
     return res.data
   }, {
     enabled: !!currentProject,
@@ -369,45 +369,37 @@ export default function Analysis() {
         {isLoading ? (
           <div className="text-center py-12 text-slate-400">Loading tasks...</div>
         ) : jobs.length > 0 ? (
-          <div className="grid gap-3">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-sm divide-y divide-slate-100 overflow-hidden">
             {jobs.map((job: any) => (
               <div
                 key={job.id}
                 onClick={() => navigate(`/${currentProject?.id}/jobs/${job.id}`)}
-                className="bg-white p-6 rounded-xl border border-slate-200 hover:border-blue-400 cursor-pointer transition-all shadow-sm"
+                className="flex items-center gap-3 px-4 py-2 hover:bg-slate-50 cursor-pointer transition-colors"
+                title={job.hypothesis}
               >
-                <div className="flex justify-between items-center">
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-4 flex-wrap">
-                      <span className="text-lg font-bold text-slate-900">{job.name?.replace('Force-Download: ', '')}</span>
-                      {job.status === 'completed' ? (
-                        <span className="px-3 py-1 rounded text-xs font-bold uppercase bg-green-100 text-green-700">
-                          {job.status}
-                        </span>
-                      ) : job.status === 'running' ? (
-                        <div className="flex items-center gap-3">
-                          <span className="px-3 py-1 rounded text-xs font-bold uppercase bg-blue-100 text-blue-700 animate-pulse flex items-center gap-1.5">
-                            <svg className="animate-spin h-4 w-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                            </svg>
-                            {job.status}
-                          </span>
-                          {job.progress_text && (
-                            <span className="text-xs text-blue-600 bg-blue-50 px-3 py-1 rounded border border-blue-100 font-mono">
-                              {formatProgress(job.progress_text)}
-                            </span>
-                          )}
-                        </div>
-                      ) : (
-                        <span className="px-3 py-1 rounded text-xs font-bold uppercase bg-slate-100 text-slate-500">
-                          {job.status}
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-sm text-slate-500 truncate max-w-2xl">{job.hypothesis}</div>
-                  </div>
-                </div>
+                <span className="flex-1 min-w-0 truncate text-sm font-medium text-slate-800">
+                  {job.name?.replace('Force-Download: ', '')}
+                </span>
+                {job.status === 'running' && job.progress_text && (
+                  <span className="hidden sm:inline text-[11px] text-blue-600 bg-blue-50 px-2 py-0.5 rounded border border-blue-100 font-mono truncate max-w-[40%]">
+                    {formatProgress(job.progress_text)}
+                  </span>
+                )}
+                {job.status === 'completed' ? (
+                  <span className="shrink-0 px-2 py-0.5 rounded text-[11px] font-semibold uppercase bg-green-100 text-green-700">completed</span>
+                ) : job.status === 'running' ? (
+                  <span className="shrink-0 px-2 py-0.5 rounded text-[11px] font-semibold uppercase bg-blue-100 text-blue-700 flex items-center gap-1.5">
+                    <svg className="animate-spin h-3 w-3" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    running
+                  </span>
+                ) : job.status === 'failed' ? (
+                  <span className="shrink-0 px-2 py-0.5 rounded text-[11px] font-semibold uppercase bg-red-100 text-red-700">failed</span>
+                ) : (
+                  <span className="shrink-0 px-2 py-0.5 rounded text-[11px] font-semibold uppercase bg-slate-100 text-slate-500">{job.status}</span>
+                )}
               </div>
             ))}
           </div>

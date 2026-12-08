@@ -33,9 +33,6 @@ class DockerService:
             if max_articles_percent is not None:
                 cmd.extend(["--max-articles-percent", str(max_articles_percent)])
 
-            if job_type == "download":
-                cmd.append("--download-only")
-                
             if force_refresh:
                 cmd.append("--force-refresh")
 

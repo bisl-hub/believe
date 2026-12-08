@@ -238,11 +238,11 @@ export default function Configs() {
                             <div>
                                 <label className="block text-sm font-medium text-slate-700 mb-1">Dataset (Required)</label>
                                 <select value={acDefaultDatasetId} onChange={e => setAcDefaultDatasetId(e.target.value ? Number(e.target.value) : '')} required className="w-full bg-slate-50 border border-slate-300 rounded-lg px-4 py-2">
-                                    <option value="" disabled>Select a downloaded dataset</option>
-                                    {datasetConfigs?.filter((ds: any) => ds.is_downloaded || ds.download_job_status === 'completed').length === 0 && (
-                                        <option value="" disabled>No datasets fully downloaded yet</option>
+                                    <option value="" disabled>Select a dataset</option>
+                                    {(!datasetConfigs || datasetConfigs.length === 0) && (
+                                        <option value="" disabled>No datasets yet</option>
                                     )}
-                                    {datasetConfigs?.filter((ds: any) => ds.is_downloaded || ds.download_job_status === 'completed').map((ds: any) => (
+                                    {datasetConfigs?.map((ds: any) => (
                                         <option key={ds.id} value={ds.id}>{ds.name} ({ds.source_type})</option>
                                     ))}
                                 </select>
