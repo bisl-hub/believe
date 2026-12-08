@@ -69,7 +69,27 @@ def _extract_json_object(text: str) -> Dict[str, object]:
                 return payload
         except json.JSONDecodeError:
             continue
-    return {}
+    return _extract_fields_leniently(text or "")
+
+
+def _extract_fields_leniently(text: str) -> Dict[str, object]:
+    """Fallback for almost-JSON replies, e.g. gpt-oss writing `"confidence": 0. nine`.
+
+    Without this, one broken value makes the whole reply unparseable and the
+    article is silently recorded as neutral with an empty rationale.
+    """
+    payload: Dict[str, object] = {}
+    for key in ("verdict", "rationale", "evidence"):
+        m = re.search(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % key, text, re.S)
+        if m:
+            try:
+                payload[key] = json.loads(f'"{m.group(1)}"')
+            except json.JSONDecodeError:
+                payload[key] = m.group(1)
+    m = re.search(r'"confidence"\s*:\s*"?([A-Za-z]+|[0-9]*\.?[0-9]+)"?\s*[,}\n]', text)
+    if m:
+        payload["confidence"] = m.group(1)
+    return payload if "verdict" in payload else {}
 
 def _normalize_verdict(value: object) -> str:
     if isinstance(value, str):
@@ -180,6 +200,7 @@ def evaluate_articles_with_llm(hypothesis: str, articles: Sequence[Article]) -> 
             log.error("Output file from Go worker is completely missing.")
             return []
             
+        unparsed: List[str] = []
         with open(output_path, 'r', encoding='utf-8') as f:
             for line in f:
                 if not line.strip(): continue
@@ -206,6 +227,8 @@ def evaluate_articles_with_llm(hypothesis: str, articles: Sequence[Article]) -> 
                     continue
                     
                 payload = _extract_json_object(content)
+                if not payload:
+                    unparsed.append(pmid)
                 verdict = _normalize_verdict(payload.get("verdict"))
                 if verdict not in SUPPORTED_VERDICTS: verdict = "neutral"
                 confidence = _parse_confidence(payload.get("confidence"))
@@ -215,6 +238,9 @@ def evaluate_articles_with_llm(hypothesis: str, articles: Sequence[Article]) -> 
                     pmid=pmid, title=article.title, abstract=article.abstract, year=article.year,
                     hypothesis=hypothesis, verdict=verdict, confidence=confidence, rationale=rationale
                 ))
+        if unparsed:
+            log.warning(f"{len(unparsed)} LLM replies could not be parsed and were recorded as neutral "
+                        f"(e.g. PMIDs {', '.join(unparsed[:5])})")
         return results
         
     finally:
