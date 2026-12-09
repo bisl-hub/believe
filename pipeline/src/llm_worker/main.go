@@ -27,9 +27,10 @@ type JobOutput struct {
 }
 
 var (
-	apiKey     string
-	baseUrl    string
-	httpClient *http.Client
+	apiKey      string
+	baseUrl     string
+	httpClient  *http.Client
+	maxAttempts = 6
 )
 
 func init() {
@@ -53,7 +54,7 @@ func main() {
 	if baseUrl == "" {
 		baseUrl = "http://localhost:11433/v1"
 	}
-	
+
 	// Ensure we point to the chat completions endpoint
 	urlStr := baseUrl
 	if urlStr[len(urlStr)-1] != '/' {
@@ -69,7 +70,7 @@ func main() {
 
 	// Setup high-throughput HTTP client
 	// PERFORMANCE TUNING: Disabling HTTP/2 completely to prevent "sticky routing"
-	// through the HAProxy/LiteLLM. By forcing thousands of physical HTTP/1.1 TCP 
+	// through the HAProxy/LiteLLM. By forcing thousands of physical HTTP/1.1 TCP
 	// connections (MaxConnsPerHost), we force the downstream proxy to balance
 	// the traffic across all 8 vLLM servers instead of funneling it into 1.
 	dialer := &net.Dialer{
@@ -84,9 +85,21 @@ func main() {
 		IdleConnTimeout:     90 * time.Second,
 		ForceAttemptHTTP2:   false,
 	}
+	// Per-request timeout and retry cap. A request that hangs without an error
+	// (e.g. a stuck upstream worker) must be dropped and retried elsewhere,
+	// not hold its concurrency slot for hours. Defaults sized for saturated
+	// runs: at 4 jobs x 4096 concurrency, normal queueing latency is ~2 min.
+	requestTimeoutSec := 300
+	if val, err := strconv.Atoi(os.Getenv("LLM_REQUEST_TIMEOUT_SEC")); err == nil && val > 0 {
+		requestTimeoutSec = val
+	}
+	if val, err := strconv.Atoi(os.Getenv("LLM_MAX_ATTEMPTS")); err == nil && val > 0 {
+		maxAttempts = val
+	}
+	fmt.Fprintf(os.Stderr, "LLM request timeout %ds, max attempts %d\n", requestTimeoutSec, maxAttempts)
 	httpClient = &http.Client{
 		Transport: transport,
-		Timeout:   600 * time.Second,
+		Timeout:   time.Duration(requestTimeoutSec) * time.Second,
 	}
 
 	inFile, err := os.Open(inputFile)
@@ -142,9 +155,9 @@ func main() {
 			defer wg.Done()
 			for job := range jobChan {
 				out := processJob(urlStr, job)
-				
+
 				outBytes, _ := json.Marshal(out)
-				
+
 				outMutex.Lock()
 				outWriter.Write(outBytes)
 				outWriter.WriteString("\n")
@@ -182,7 +195,7 @@ func processJob(urlStr string, job JobInput) JobOutput {
 	}
 
 	var lastErr string
-	for attempt := 0; attempt < 30; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			shift := attempt
 			if shift > 7 {
@@ -231,7 +244,7 @@ func processJob(urlStr string, job JobInput) JobOutput {
 	}
 
 	out.Error = lastErr
-	fmt.Fprintf(os.Stderr, "     └─ [Go Retry] All 30 attempts failed for PMID %s: %s\n", job.PMID, lastErr)
+	fmt.Fprintf(os.Stderr, "     └─ [Go Retry] All %d attempts failed for PMID %s: %s\n", maxAttempts, job.PMID, lastErr)
 	return out
 }
 
